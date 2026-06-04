@@ -1,0 +1,17 @@
+[project]
+name = "eri"
+version = "1.0.0"
+description = "eriClaw - AI Coding Agent with Slack IM integration (Python)"
+requires-python = ">=3.11"
+dependencies = [
+    "slack-sdk>=3.27.0",
+    "slack-bolt>=1.18.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.0",
+    "rich>=13.7.0",
+    "croniter>=2.0.0",
+    "diff-match-patch>=20200713",
+]
+
+[project.scripts]
+eri = "eri.__main__:main"
