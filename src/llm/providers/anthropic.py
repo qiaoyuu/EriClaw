@@ -383,7 +383,7 @@ async def _complete_fn(model: dict, context: dict, options: dict | None = None) 
 anthropic_provider = {
     "name": "anthropic",
     "api": "anthropic-messages",
-    "match": lambda model: model.get("api") == "anthropic-messages",
+    "match": lambda model: model.get("api") == "anthropic-messages" and model.get("provider") != "minimax",
     "stream": _stream_fn,
     "complete": _complete_fn,
 }

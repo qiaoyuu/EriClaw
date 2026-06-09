@@ -67,9 +67,9 @@ async def validate_sandbox(config: dict) -> None:
 
 # ── Executor Factory ──
 
-def create_executor(config: dict):
+def create_executor(config: dict, cwd: str | None = None):
     if config["type"] == "host":
-        return HostExecutor()
+        return HostExecutor(cwd=cwd)
     return DockerExecutor(config["container"])
 
 
@@ -112,6 +112,9 @@ def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
 
 
 class HostExecutor:
+    def __init__(self, cwd: str | None = None):
+        self.cwd = cwd
+
     async def exec(self, command: str, options: dict | None = None) -> ExecResult:
         options = options or {}
         timeout = options.get("timeout")
@@ -123,6 +126,7 @@ class HostExecutor:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 shell=True,
+                cwd=self.cwd,
                 # Unix: 创建新进程组，使子进程属于同一个组
                 start_new_session=True if sys.platform != "win32" else False,
             )

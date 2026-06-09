@@ -1,19 +1,31 @@
 """
 Write 工具 — 通过 Executor 写入文件
+
+将内容 base64 编码后，通过一条 python -c 命令在 executor 中解码并写入。
+单条命令避免 && 和 mkdir -p 在 Windows cmd.exe 下的兼容问题。
 """
 
-
-def _shell_escape(s: str) -> str:
-    return "'" + s.replace("'", "'\\''") + "'"
+import base64
 
 
 def create_write_tool(executor):
     async def execute(tool_call_id, args, signal=None):
         path = args["path"]
         content = args["content"]
-        import os as os_module
-        dir_part = os_module.path.dirname(path) if "/" in path else "."
-        cmd = f"mkdir -p {_shell_escape(dir_part)} && printf '%s' {_shell_escape(content)} > {_shell_escape(path)}"
+
+        # base64 编码，避免 shell 特殊字符问题
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        # 路径转正斜杠，避免反斜杠在 python -c 中被当转义字符
+        safe_path = path.replace("\\", "/")
+
+        # 一条 python -c 命令完成创建目录 + 写文件
+        # 外层双引号兼容 cmd.exe；内层单引号是 Python 字符串字面量
+        py_code = (
+            "import pathlib, base64; "
+            f"pathlib.Path('{safe_path}').parent.mkdir(parents=True, exist_ok=True); "
+            f"pathlib.Path('{safe_path}').write_bytes(base64.b64decode('{encoded}'))"
+        )
+        cmd = f'python -c "{py_code}"'
 
         result = await executor.exec(cmd, {"signal": signal})
         if result.code != 0:

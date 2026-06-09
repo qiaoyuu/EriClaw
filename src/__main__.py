@@ -28,7 +28,7 @@ load_dotenv(override=True)
 
 from src.agent import AgentManager, create_slack_context, sync_log_to_session_manager
 from src.events import create_events_watcher
-from src.log import info, success, warn, error as log_error
+from src.log import info, success, warn, error as log_error, bot_response
 from src.sandbox import parse_sandbox_arg, validate_sandbox
 from src.store import ChannelStore
 
@@ -237,6 +237,19 @@ async def main():
                 await web_client.chat_postMessage(channel=channel, text="_没有正在运行的任务_")
             return
 
+        # /new 命令：清空上下文，开始新会话（同时清空 context.jsonl）
+        if clean_text.lower() in ("/new", "/reset", "/clear"):
+            if agent_manager.is_running(channel):
+                await web_client.chat_postMessage(channel=channel, text="_正在运行中，请先 stop_")
+                return
+            runner = agent_manager.get_channel(channel)
+            runner.clear_session()
+            await web_client.chat_postMessage(
+                channel=channel,
+                text="_上下文已清理，开始新会话_"
+            )
+            return
+
         # 下载附件
         attachments = []
         if files:
@@ -246,7 +259,7 @@ async def main():
         ctx = create_slack_context(channel, web_client)
 
         try:
-            await ctx.respond("_Thinking..._")
+            await ctx["respond"]("_Thinking..._")
 
             from datetime import datetime, timezone
             now = datetime.now(timezone.utc).isoformat()
@@ -259,30 +272,26 @@ async def main():
 
             # 运行 agent
             runner = agent_manager.get_channel(channel)
-            # 注入用户/频道信息
-            runner.channels = [dict(v) for v in channels_map.values()]
-            runner.users = [dict(v) for v in users_map.values()]
+            response = await runner.run(formatted_message, ctx, ts, user=user)
 
-            response = await runner.run(formatted_message, ctx, ts)
-
-            await ctx.flush()
+            await ctx["flush"]()
 
             # [SILENT] 处理
             if response and (response.strip() == "[SILENT]" or response.strip().startswith("[SILENT]")):
-                await ctx.delete_message()
+                await ctx["delete_message"]()
                 info("静默响应（已删除消息）")
                 return
 
             if response and response.strip():
-                await ctx.set_working(False)
-                await ctx.replace_message(response)
+                await ctx["set_working"](False)
+                await ctx["replace_message"](response)
                 bot_response(ctx_name, response)
             else:
-                await ctx.replace_message("_完成_")
+                await ctx["replace_message"]("_完成_")
         except Exception as e:
             log_error("处理错误", str(e))
             try:
-                await ctx.replace_message(f"_错误: {e}_")
+                await ctx["replace_message"](f"_错误: {e}_")
             except Exception:
                 pass
 

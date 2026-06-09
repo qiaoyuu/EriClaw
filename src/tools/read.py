@@ -59,6 +59,13 @@ def create_read_tool(executor):
         output_text = content
         end_line = start_line + len(content_lines) - 1
 
+        # cat -n 行号前缀，让 LLM 在被截断时知道读到哪一行
+        if output_text.strip():
+            raw_lines = output_text.split("\n")
+            numbered = [f"{(start_line + i):>6}\t{line}" for i, line in enumerate(raw_lines)]
+            output_text = "\n".join(numbered)
+            end_line = start_line + len(raw_lines) - 1
+
         if truncated:
             output_text += f"\n\n[显示行 {start_line}-{end_line} / {total_file_lines}, 已截断. 使用 offset={end_line + 1} 继续]"
         elif user_limited_lines is not None:

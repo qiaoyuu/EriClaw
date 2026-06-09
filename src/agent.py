@@ -11,11 +11,13 @@ from pathlib import Path
 
 from src.agent_core import Agent, convert_to_llm
 from src.llm.client import complete
+from src.memory import MemoryManager
+from src.skills import SkillManager
 from src.log import info, warn as log_warn
 from src.prompt import build_system_prompt
 from src.sandbox import create_executor, validate_sandbox
 from src.session import AuthStorage, SessionManager, SettingsManager
-from src.tools import create_eri_tools, set_upload_function
+from src.tools import create_eri_tools, set_upload_function, create_history_tool, create_skill_tool
 
 from src.slack_context import create_slack_context
 
@@ -146,11 +148,21 @@ class AgentRunner:
         self.running = False
         self._agent = None
         self._session_manager = None
+        self._current_user: str = ""
         # 外部注入的用户/频道缓存
         self.channels: list[dict] = []
         self.users: list[dict] = []
 
     # ── MEMORY.md 读取 ──
+
+    def clear_session(self) -> None:
+        """清空 agent 消息和 context.jsonl"""
+        if self._agent:
+            self._agent.messages.clear()
+        self._clear_context_file()
+        # 重建 SessionManager
+        channel_dir = os.path.join(self.working_dir, self.channel_id)
+        self._session_manager = SessionManager.create(channel_dir)
 
     def _read_memory(self) -> str:
         parts = []
@@ -180,6 +192,27 @@ class AgentRunner:
 
         return "\n\n".join(parts)
 
+    # ── 审计日志 ──
+
+    async def _write_audit_log(self, tool_name: str, tool_call_id: str, args: dict, is_error: bool) -> None:
+        """记录工具调用到审计日志 audit.jsonl"""
+        channel_dir = os.path.join(self.working_dir, self.channel_id)
+        audit_path = Path(channel_dir) / "audit.jsonl"
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "channelId": self.channel_id,
+            "user": self._current_user,
+            "toolName": tool_name,
+            "toolCallId": tool_call_id,
+            "args": args,
+            "isError": is_error,
+        }
+        try:
+            with open(audit_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as e:
+            log_warn("写入审计日志失败", str(e))
+
     async def ensure_session(self):
         if self.session:
             return
@@ -195,6 +228,12 @@ class AgentRunner:
 
         tools = create_eri_tools(self.executor)
 
+        memory_manager = MemoryManager(channel_dir)
+        tools.append(create_history_tool(memory_manager))
+
+        skill_manager = SkillManager(os.path.join(self.working_dir, "skills"), self.executor)
+        tools.append(create_skill_tool(skill_manager))
+
         agent = Agent({
             "initialState": {
                 "systemPrompt": "",
@@ -202,6 +241,8 @@ class AgentRunner:
                 "tools": tools,
             },
             "getApiKey": lambda provider: get_anthropic_api_key(self.auth_storage),
+            "memoryManager": memory_manager,
+            "auditLog": self._write_audit_log,
         })
 
         loaded_session = session_manager.build_session_context()
@@ -218,17 +259,23 @@ class AgentRunner:
         self.session = {"agent": agent, "settingsManager": settings_manager}
         info(f"Session 就绪: {channel_dir}")
 
-    async def run(self, user_message: str, ctx, exclude_slack_ts: str | None = None) -> str:
+    async def run(self, user_message: str, ctx, exclude_slack_ts: str | None = None, user: str = "") -> str:
         if self.running:
             raise RuntimeError("Already running")
         self.running = True
+        self._current_user = user
 
         try:
             await self.ensure_session()
 
             channel_dir = os.path.join(self.working_dir, self.channel_id)
+
+            # 设 CWD 到频道目录，使 LLM 能直接用文件名访问频道文件
+            if hasattr(self.executor, 'cwd'):
+                self.executor.cwd = channel_dir
+
             workspace_path = (
-                self.executor.get_workspace_path(channel_dir.replace(f"/{self.channel_id}", ""))
+                self.executor.get_workspace_path(os.path.dirname(channel_dir.rstrip(os.sep)))
                 if hasattr(self.executor, "get_workspace_path")
                 else self.working_dir
             )
@@ -237,12 +284,10 @@ class AgentRunner:
             memory = self._read_memory()
             info(f"[{self.channel_id}] 记忆: {len(memory)} 字符")
 
-            # 构建包含记忆、频道、用户信息的 system prompt
+            # 构建 system prompt（精简版，不含频道/用户映射）
             self._agent.system_prompt = build_system_prompt(
                 workspace_path, self.channel_id,
                 memory=memory,
-                channels=self.channels,
-                users=self.users,
             )
 
             # 设置上传函数（attach 工具）
@@ -275,6 +320,9 @@ class AgentRunner:
             return _extract_text(last_assistant) if last_assistant else ""
         finally:
             self.running = False
+            # 将完整消息状态持久化到 context.jsonl
+            if self._agent and self._session_manager:
+                self._session_manager.save_messages(self._agent.messages)
 
     def _handle_event(self, event: dict, ctx) -> None:
         import asyncio
@@ -304,24 +352,9 @@ class AgentRunner:
         elif etype == "compaction_end":
             saved = event.get("tokensBefore", 0) - event.get("tokensAfter", 0)
             info(f"上下文压缩完成 (节省 {saved} tokens)")
-
-            memory_update = event.get("memory_update", "")
-            if memory_update:
-                channel_memory = os.path.join(self.working_dir, self.channel_id, "MEMORY.md")
-                try:
-                    if not os.path.exists(channel_memory):
-                        Path(channel_memory).write_text("# 长期记忆：用户偏好、关键事实、工作约定等\n\n", encoding="utf-8")
-                    Path(channel_memory).write_text(
-                        Path(channel_memory).read_text("utf-8").rstrip() + "\n\n" + memory_update,
-                        encoding="utf-8",
-                    )
-                    info(f"[{self.channel_id}] 已自动更新长期记忆")
-                except Exception as e:
-                    log_warn("写入长期记忆失败", str(e))
-
-            asyncio.ensure_future(ctx["respond_in_thread"](
-                f"_上下文压缩完成: {_format_tokens(event.get('tokensBefore', 0))} -> {_format_tokens(event.get('tokensAfter', 0))} (节省 {_format_tokens(saved)})_"
-            ))
+            # 持久化已交由 _compact_if_needed 中的 MemoryManager 处理
+            # 不向用户展示压缩摘要，只删除"正在压缩..."提示
+            asyncio.ensure_future(ctx["delete_message"]())
 
     def abort(self) -> None:
         if self._agent:
@@ -345,7 +378,7 @@ class AgentManager:
             info(f"  API: {self.model['baseUrl']}")
 
         await validate_sandbox(self.sandbox_config)
-        self.executor = create_executor(self.sandbox_config)
+        self.executor = create_executor(self.sandbox_config, cwd=self.working_dir)
 
         auth_dir = os.path.join(os.path.expanduser("~"), ".pi", "eriClaw")
         Path(auth_dir).mkdir(parents=True, exist_ok=True)
@@ -385,11 +418,21 @@ def _extract_text(msg: dict | None) -> str:
         return ""
     content = msg["content"]
     if isinstance(content, str):
-        return content
+        return _strip_internal_tags(content)
     if isinstance(content, list):
         texts = [c.get("text", "") for c in content if c.get("type") == "text"]
-        return "\n".join(texts)
+        return _strip_internal_tags("\n".join(texts))
     return ""
+
+
+def _strip_internal_tags(text: str) -> str:
+    """移除模型内部的 <think> 标签及内容，以及纯 markdown 表格行"""
+    import re
+    # 去掉 <think>...</think> 整个块
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    # 去掉独立的 <think> 或 </think>（没有配对的情况）
+    text = re.sub(r"</?think>", "", text)
+    return text.strip()
 
 
 def _extract_tool_result(result) -> str:

@@ -47,6 +47,9 @@ src/
 ├── session.py        # 会话管理
 ├── sandbox.py        # 执行器抽象（Host / Docker）
 ├── log.py            # 日志工具
+├── memory.py         # 两层记忆系统（MEMORY.md + HISTORY.md）
+├── safety.py         # 敏感信息脱敏 SensitiveMask
+├── skills.py         # Skills 自扩展系统 SkillManager
 ├── llm/              # LLM 抽象层
 │   ├── client.py
 │   ├── provider_registry.py
@@ -61,7 +64,11 @@ src/
     ├── grep.py
     ├── glob_.py
     ├── ls.py
-    └── attach.py
+    ├── attach.py
+    ├── history.py    # HISTORY.md 搜索工具
+    └── skill.py      # run_skill 工具
+tests/
+└── test_smoke.py     # 冒烟测试（10 个用例）
 ```
 
 ## 架构要点
@@ -72,3 +79,6 @@ src/
 - **Executor 抽象** — 通过 `--sandbox host|docker:<容器>` 切换执行环境
 - **事件系统** — 支持 immediate / one-shot / periodic 三种文件事件调度
 - **持久化** — context.jsonl（会话）+ log.jsonl（日志）+ MEMORY.md（长期记忆）
+
+
+```

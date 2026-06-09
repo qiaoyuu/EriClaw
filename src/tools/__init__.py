@@ -12,6 +12,8 @@ from src.tools.edit import create_edit_tool
 from src.tools.grep import create_grep_tool
 from src.tools.glob_ import create_glob_tool
 from src.tools.ls import create_ls_tool
+from src.tools.history import create_history_tool
+from src.tools.skill import create_skill_tool
 
 
 def create_eri_tools(executor):
@@ -27,4 +29,4 @@ def create_eri_tools(executor):
     ]
 
 
-__all__ = ["create_eri_tools", "set_upload_function"]
+__all__ = ["create_eri_tools", "set_upload_function", "create_history_tool", "create_skill_tool"]
