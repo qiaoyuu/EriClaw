@@ -55,6 +55,10 @@ def create_ls_tool(executor):
             "List directory contents with details (file type, size, modification time). "
             "Shows a tree-like view of the directory structure. Use this to explore project structure before reading files."
         ),
+        "prompt_snippet": "List directory contents (tree view, max depth 4)",
+        "prompt_guidelines": [
+            "Use ls to explore project structure before reading individual files",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

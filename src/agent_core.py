@@ -26,8 +26,15 @@ from src.safety import SensitiveMask
 # ── Token 估算 ──
 
 def estimate_tokens(messages: list) -> int:
+    """Token 估算 — 优先使用 LLM 返回的实际 usage 数据，回退到 chars/3 启发式。"""
     total = 0
     for m in messages:
+        # 优先使用 LLM 返回的实际 token 计数
+        usage = m.get("usage")
+        if usage and usage.get("totalTokens", 0) > 0:
+            total += usage["totalTokens"]
+            continue
+
         content = m.get("content", "")
         if isinstance(content, str):
             total += math.ceil(len(content) / 3)
@@ -85,10 +92,11 @@ def convert_to_llm(messages: list) -> list:
 
 # ── Agent ──
 
-COMPACTION_THRESHOLD = 0.75
-KEEP_TURNS = 3
-TURN_THRESHOLD = 50  # 50 轮对话 → 触发自动压缩
-COMPACTION_COOLDOWN_TURNS = 10  # 压缩后至少间隔 N 条新用户消息才再次自动压缩
+# pi-mono 风格：Token 触发压缩
+RESERVE_TOKENS = 16384       # context window 预留余量
+KEEP_RECENT_TOKENS = 20000   # 保留最近的 token 数
+COMPACTION_COOLDOWN_TURNS = 20  # 压缩后至少间隔 N 条新用户消息才再次自动压缩
+POST_RESTORE_SKIP_TURNS = 5     # Session 恢复后前 N 条用户消息跳过压缩，避免加载大量历史后频繁压缩
 
 # 工具结果截断
 # 单个工具结果文本最大字符数（≈1000 tokens），防止大文件内容撑爆上下文
@@ -107,15 +115,21 @@ class Agent:
         self.tools: list = list(init.get("tools", []))
 
         self._messages: list = list(init.get("messages", []))
+        # _message_seqs: 与 _messages 平行的 session seq 列表。
+        # seq 来自 SessionManager.append_message() 的返回值，用于 compaction 时定位 firstKeptSeq。
+        # None 表示消息尚未持久化到 session 文件。
+        self._message_seqs: list[int | None] = [None] * len(self._messages)
         self._listeners: set = set()
         self._abort_controller: Any = None
         self.is_streaming: bool = False
         self.get_api_key = options.get("getApiKey")
         self.memory_manager = options.get("memoryManager")
+        self.memory_service = options.get("memoryService")
         self.audit_log = options.get("auditLog")  # async callable(tool_name, tool_call_id, args, is_error)
         self._tool_only_rounds: int = 0  # 连续工具调用轮次计数
         self._user_turns: int = 0  # 累计用户消息数（用于压缩冷却）
         self._last_compaction_turn: int = 0  # 上次压缩时的用户消息数
+        self._skip_compaction_until_turn: int = 0  # 此轮数前跳过压缩（session 恢复后的冷却期）
 
         # 从已加载消息初始化 turn 计数（防止 session 恢复后冷却期不准）
         for m in self._messages:
@@ -124,6 +138,10 @@ class Agent:
             elif m.get("role") == "compactionSummary":
                 self._last_compaction_turn = self._user_turns
 
+        # Session 恢复后的压缩冷却期：前 N 条用户消息不压缩
+        if self._user_turns > 0:
+            self._skip_compaction_until_turn = self._user_turns + POST_RESTORE_SKIP_TURNS
+
     @property
     def messages(self) -> list:
         return self._messages
@@ -131,6 +149,7 @@ class Agent:
     @messages.setter
     def messages(self, msgs: list) -> None:
         self._messages = list(msgs)
+        self._message_seqs = [None] * len(msgs)
         # 重新计数 user_turns（可能从 session 加载了大量消息）
         self._user_turns = 0
         self._last_compaction_turn = 0
@@ -139,6 +158,23 @@ class Agent:
                 self._user_turns += 1
             elif m.get("role") == "compactionSummary":
                 self._last_compaction_turn = self._user_turns
+        # 消息集重新赋值后也进入压缩冷却期
+        if self._user_turns > 0:
+            self._skip_compaction_until_turn = self._user_turns + POST_RESTORE_SKIP_TURNS
+
+    def load_messages_with_seqs(self, msgs: list[dict], seqs: list[int | None]) -> None:
+        """从 session 加载消息及对应的 seq。"""
+        self._messages = list(msgs)
+        self._message_seqs = list(seqs)
+        self._user_turns = 0
+        self._last_compaction_turn = 0
+        for m in self._messages:
+            if m.get("role") == "user":
+                self._user_turns += 1
+            elif m.get("role") == "compactionSummary":
+                self._last_compaction_turn = self._user_turns
+        if self._user_turns > 0:
+            self._skip_compaction_until_turn = self._user_turns + POST_RESTORE_SKIP_TURNS
 
     def subscribe(self, listener):
         self._listeners.add(listener)
@@ -195,6 +231,19 @@ class Agent:
         iterations = 0
         MAX_ITERATIONS = 50
 
+        # 从 MemoryService 检索相关记忆（仅在每轮对话开始时检索一次）
+        retrieved_memories = ""
+        if self.memory_service:
+            try:
+                last_user_text = self._get_last_user_text()
+                if last_user_text:
+                    results = await self.memory_service.retrieve(last_user_text, k=5)
+                    if results:
+                        lines = [f"- [{m.type}] {m.content}" for m in results]
+                        retrieved_memories = "## 相关记忆\n" + "\n".join(lines)
+            except Exception as e:
+                print(f"[Agent] memory_service.retrieve failed: {e}")
+
         while has_tool_calls and iterations < MAX_ITERATIONS:
             iterations += 1
             if signal.get("abort"):
@@ -209,12 +258,17 @@ class Agent:
                 parts = []
                 for s in summaries:
                     text = s.get("summary", "")
-                    if s.get("memory_update"):
-                        text += f"\n记忆: {s['memory_update']}"
+                    mem = s.get("memory_update", "")
                     if text.strip():
                         parts.append(text.strip())
+                    if mem:
+                        parts.append(f"[新记忆] {mem}")
                 if parts:
                     system += "\n\n## 对话历史摘要（已压缩的早期对话）\n" + "\n\n".join(parts)
+
+            # 注入 MemoryService 检索结果
+            if retrieved_memories:
+                system += "\n\n" + retrieved_memories
 
             llm_messages = convert_to_llm(self._messages)
             context = {
@@ -280,55 +334,112 @@ class Agent:
                 await self._emit({"type": "message_end", "message": assistant_msg})
                 await self._emit({"type": "turn_end", "message": assistant_msg, "toolResults": []})
 
+    # ── 工具方法 ──
+
+    def _get_last_user_text(self) -> str:
+        """提取 messages 中最后一条用户消息的文本内容。"""
+        for m in reversed(self._messages):
+            if m.get("role") == "user":
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    texts = [c.get("text", "") for c in content
+                             if isinstance(c, dict) and c.get("type") == "text"]
+                    return " ".join(texts)
+                return str(content)
+        return ""
+
     # ── 上下文压缩 ──
 
     def _should_compact(self) -> bool:
         context_window = self.model.get("contextWindow", 128000)
-        threshold = int(context_window * COMPACTION_THRESHOLD)
         estimated = estimate_tokens(self._messages)
-        return estimated > threshold
+        return estimated > context_window - RESERVE_TOKENS
 
     def _select_messages_for_compaction(self) -> dict | None:
         if len(self._messages) < 10:
             return None
 
-        keep_count = 0
-        split_index = len(self._messages)
         MIN_KEEP = 8  # 保底保留最近 8 条
+        accumulated = 0
 
+        # 从后向前遍历，累积 token 估算值
+        cut_index = len(self._messages)
         for i in range(len(self._messages) - 1, -1, -1):
-            msg = self._messages[i]
-            if msg.get("role") == "assistant":
-                has_tc = any(c.get("type") == "toolCall" for c in (msg.get("content") or []) if isinstance(msg.get("content"), list))
-                if not has_tc:
-                    keep_count += 1
-                    if keep_count >= KEEP_TURNS:
-                        split_index = i
-                        break
+            accumulated += self._estimate_message_tokens(self._messages[i])
+            if accumulated >= KEEP_RECENT_TOKENS:
+                cut_index = i
+                break
 
-        # Bug fix: 当没有足够的非工具 assistant 消息时，
-        # 保底保留最近 MIN_KEEP 条消息，避免全部被压缩
-        if keep_count < KEEP_TURNS:
-            split_index = max(0, len(self._messages) - MIN_KEEP)
+        # 所有消息的 token 总和仍不足 KEEP_RECENT_TOKENS，
+        # 但 _should_compact 返回 True（消息数量多但每条很小）
+        if cut_index >= len(self._messages):
+            cut_index = max(0, len(self._messages) - MIN_KEEP)
 
-        if split_index < 2:
+        # 保底保留最近的 MIN_KEEP 条消息
+        max_cut = len(self._messages) - MIN_KEEP
+        if cut_index > max_cut:
+            cut_index = max_cut
+
+        if cut_index < 2:
             return None
 
-        compact = self._messages[:split_index]
-        keep = self._messages[split_index:]
+        # 尝试对齐到用户消息边界（完整轮次）
+        turn_boundary = self._find_turn_boundary(cut_index)
+        if turn_boundary is not None and turn_boundary >= 2:
+            cut_index = turn_boundary
+
+        compact = self._messages[:cut_index]
+        keep = self._messages[cut_index:]
 
         if len(compact) < 4:
             return None
 
-        return {"keep": keep, "compact": compact}
+        return {"keep": keep, "compact": compact, "split_index": cut_index}
+
+    def _estimate_message_tokens(self, msg: dict) -> int:
+        """估算单条消息的 token 数。"""
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            return max(1, math.ceil(len(content) / 3)) + 5
+        elif isinstance(content, list):
+            total = 0
+            for c in content:
+                ctype = c.get("type", "")
+                if ctype == "text":
+                    total += math.ceil(len(c.get("text", "")) / 3)
+                elif ctype == "toolCall":
+                    total += math.ceil(len(c.get("name", "")) / 3)
+                    total += len(json.dumps(c.get("arguments", {}))) / 3
+            return max(1, math.ceil(total)) + 5
+        return 5
+
+    def _find_turn_boundary(self, start_index: int) -> int | None:
+        """从 start_index 向左查找最近的消息轮次起始位置（user 消息）。"""
+        for i in range(start_index, -1, -1):
+            if self._messages[i].get("role") == "user":
+                return i
+        return None
 
     async def _generate_summary(self, compact_messages: list, signal: dict) -> dict:
-        """返回 {"summary": str, "memory_update": str}"""
+        """返回结构化摘要，参考 pi-mono 格式。
+
+        Returns:
+            dict with keys: goal, progress_done, progress_in_progress, progress_blocked,
+                            key_decisions, next_steps, critical_context, memory_update
+        """
         summary_prompt = """请总结以上对话，输出 JSON 格式（不要用 markdown 代码块包裹）。
 
-JSON 包含两个字段：
-1. "summary": 对话摘要。保留用户目标、已做决定、代码变更、关键技术决策、当前项目状态。用中文简洁总结。
-2. "memory_update": 值得长期记住的新信息（用户偏好、关键事实、工作约定等）。如果无新信息值得长期记忆，设为空字符串。注意排除已有记忆，避免重复。"""
+JSON 包含以下字段：
+1. "goal": 用户的核心目标或任务描述（一句话）
+2. "progress_done": 已完成事项的列表（数组）
+3. "progress_in_progress": 正在进行的事项列表（数组）
+4. "progress_blocked": 受阻事项列表（数组）
+5. "key_decisions": 关键技术决策或约定的列表（数组）
+6. "next_steps": 下一步计划列表（数组）
+7. "critical_context": 需要保留以便后续继续工作的关键上下文信息（如当前项目状态、文件路径、重要数据）
+8. "memory_update": 值得长期记住的新信息（用户偏好、关键事实、工作约定等）。如果无新信息值得长期记忆，设为空字符串。注意排除已有记忆，避免重复。
+
+请确保每个字段都是字符串或字符串数组，不要嵌套对象。"""
 
         llm_compatible = convert_to_llm(compact_messages)
         summary_messages = [
@@ -357,32 +468,27 @@ JSON 包含两个字段：
         try:
             parsed = json.loads(raw)
             return {
-                "summary": parsed.get("summary", raw),
+                "goal": parsed.get("goal", ""),
+                "progress_done": parsed.get("progress_done", []),
+                "progress_in_progress": parsed.get("progress_in_progress", []),
+                "progress_blocked": parsed.get("progress_blocked", []),
+                "key_decisions": parsed.get("key_decisions", []),
+                "next_steps": parsed.get("next_steps", []),
+                "critical_context": parsed.get("critical_context", ""),
                 "memory_update": parsed.get("memory_update", ""),
             }
         except json.JSONDecodeError:
-            return {"summary": raw, "memory_update": ""}
-
-    def _count_turns(self) -> int:
-        """计算 compactionSummary 之后的对话轮数（跳过已压缩历史）"""
-        # 找到最后一个 compactionSummary 的位置
-        last_summary_idx = -1
-        for i, m in enumerate(self._messages):
-            if m.get("role") == "compactionSummary":
-                last_summary_idx = i
-        # 只统计摘要之后、且不是系统注入提示的 user 消息
-        count = 0
-        for i, m in enumerate(self._messages):
-            if m.get("role") != "user" or i <= last_summary_idx:
-                continue
-            # 跳过工具轮次后自动注入的总结提示
-            content = m.get("content", [])
-            if isinstance(content, list) and content:
-                first_text = content[0].get("text", "") if isinstance(content[0], dict) else ""
-                if first_text.startswith("工具已执行完毕"):
-                    continue
-            count += 1
-        return count
+            # Fallback: 用原始文本作为 goal，其余字段为空
+            return {
+                "goal": raw,
+                "progress_done": [],
+                "progress_in_progress": [],
+                "progress_blocked": [],
+                "key_decisions": [],
+                "next_steps": [],
+                "critical_context": "",
+                "memory_update": "",
+            }
 
     async def _compact_if_needed(self, signal: dict, trigger: str = "auto") -> None:
         """自动或手动触发上下文压缩。
@@ -394,14 +500,19 @@ JSON 包含两个字段：
             return
 
         # 冷却期：自动模式下，距上次压缩不足 N 条用户消息则跳过
-        if trigger == "auto" and (self._user_turns - self._last_compaction_turn) < COMPACTION_COOLDOWN_TURNS:
+        cooldown_remaining = (self._user_turns - self._last_compaction_turn) if trigger == "auto" else 999
+        if trigger == "auto" and cooldown_remaining < COMPACTION_COOLDOWN_TURNS:
+            return
+
+        # Session 恢复冷却期：前 N 条用户消息不压缩（避免加载大量历史后频繁触发）
+        grace_remaining = (self._skip_compaction_until_turn - self._user_turns) if trigger == "auto" else 999
+        if trigger == "auto" and self._user_turns < self._skip_compaction_until_turn:
             return
 
         over_token = self._should_compact()
-        over_turn = self._count_turns() >= TURN_THRESHOLD
         force = trigger == "user"
 
-        if not force and not over_token and not over_turn:
+        if not force and not over_token:
             return
 
         selection = self._select_messages_for_compaction()
@@ -416,28 +527,77 @@ JSON 包含两个字段：
         if signal.get("abort"):
             return
 
-        summary = result.get("summary", "")
+        # 格式化结构化摘要
+        goal = result.get("goal", "")
+        progress_done = result.get("progress_done", [])
+        progress_in_progress = result.get("progress_in_progress", [])
+        progress_blocked = result.get("progress_blocked", [])
+        key_decisions = result.get("key_decisions", [])
+        next_steps = result.get("next_steps", [])
+        critical_context = result.get("critical_context", "")
         memory_update = result.get("memory_update", "")
 
-        # 持久化到 MemoryManager
+        # 组装格式化的摘要文本（用于持久化和注入）
+        summary_parts = []
+        if goal:
+            summary_parts.append(f"目标: {goal}")
+        if progress_done:
+            summary_parts.append(f"已完成:\n" + "\n".join(f"- {item}" for item in progress_done))
+        if progress_in_progress:
+            summary_parts.append(f"进行中:\n" + "\n".join(f"- {item}" for item in progress_in_progress))
+        if progress_blocked:
+            summary_parts.append(f"受阻:\n" + "\n".join(f"- {item}" for item in progress_blocked))
+        if key_decisions:
+            summary_parts.append(f"关键决策:\n" + "\n".join(f"- {item}" for item in key_decisions))
+        if next_steps:
+            summary_parts.append(f"下一步:\n" + "\n".join(f"- {item}" for item in next_steps))
+        if critical_context:
+            summary_parts.append(f"关键上下文: {critical_context}")
+        formatted_summary = "\n\n".join(summary_parts)
+
+        # 持久化到 MemoryManager（兼容旧系统）
         if self.memory_manager:
-            if summary:
-                self.memory_manager.append_history(summary, {
+            if formatted_summary:
+                self.memory_manager.append_history(formatted_summary, {
                     "tokensBefore": tokens_before,
                     "trigger": trigger,
                 })
             if memory_update:
                 self.memory_manager.append_memory(memory_update)
 
+        # 持久化到 MemoryService（混合检索系统）
+        if self.memory_service and formatted_summary:
+            try:
+                await self.memory_service.store_conversation(formatted_summary, {
+                    "tokensBefore": tokens_before,
+                    "trigger": trigger,
+                })
+            except Exception as e:
+                print(f"[Agent] memory_service.store_conversation failed: {e}")
+
         summary_message = {
             "role": "compactionSummary",
-            "summary": summary,
+            "summary": formatted_summary,
             "memory_update": memory_update,
+            "goal": goal,
+            "progress_done": progress_done,
+            "progress_in_progress": progress_in_progress,
+            "progress_blocked": progress_blocked,
+            "key_decisions": key_decisions,
+            "next_steps": next_steps,
+            "critical_context": critical_context,
             "tokensBefore": tokens_before,
             "timestamp": int(time.time() * 1000),
         }
 
+        # 更新 _messages 和 _message_seqs（保持平行）
+        split_index = selection["split_index"]
+        kept_seqs = self._message_seqs[split_index:]  # 保留的 seq（可能有 None）
         self._messages = [summary_message, *selection["keep"]]
+        self._message_seqs = [None, *kept_seqs]  # summary 的 seq 是 None
+
+        # 获取第一个保留消息的 seq（用于 session compaction entry）
+        first_kept_seq = kept_seqs[0] if kept_seqs else None
 
         tokens_after = estimate_tokens(self._messages)
         print(f"[Agent] 上下文压缩完成: {tokens_before} -> {tokens_after} tokens (节省 {tokens_before - tokens_after})", file=__import__("sys").stderr)
@@ -446,8 +606,9 @@ JSON 包含两个字段：
             "type": "compaction_end",
             "tokensBefore": tokens_before,
             "tokensAfter": tokens_after,
-            "summary": summary,
+            "summary": formatted_summary,
             "memory_update": memory_update,
+            "firstKeptSeq": first_kept_seq,
         })
 
         self._last_compaction_turn = self._user_turns
@@ -492,39 +653,70 @@ JSON 包含两个字段：
     # ── 流式 LLM 调用 ──
 
     async def _stream_response(self, context: dict, api_key: str | None, signal: dict) -> dict:
-        result = None
+        """流式 LLM 调用，带指数退避自动重试。"""
+        import asyncio
 
-        try:
-            async for event in stream(self.model, context, {"apiKey": api_key, "signal": signal}):
-                etype = event.get("type", "")
+        max_retries = 3
+        base_delay = 1.0  # seconds
 
-                if etype == "start":
-                    result = event.get("partial")
-                    await self._emit({"type": "message_start", "message": dict(result) if result else {}})
+        for attempt in range(max_retries + 1):
+            if signal.get("abort"):
+                return _make_aborted_msg()
 
-                elif etype in ("text_delta", "text_start", "thinking_start", "thinking_delta"):
-                    if result:
+            result = None
+            try:
+                async for event in stream(self.model, context, {"apiKey": api_key, "signal": signal}):
+                    etype = event.get("type", "")
+
+                    if etype == "start":
                         result = event.get("partial")
-                        await self._emit({"type": "message_update", "message": dict(result) if result else {}})
+                        await self._emit({"type": "message_start", "message": dict(result) if result else {}})
 
-                elif etype in ("toolcall_start", "toolcall_delta"):
-                    if result:
-                        result = event.get("partial")
+                    elif etype in ("text_delta", "text_start", "thinking_start", "thinking_delta"):
+                        if result:
+                            result = event.get("partial")
+                            await self._emit({"type": "message_update", "message": dict(result) if result else {}})
 
-                elif etype == "done":
-                    result = event.get("message")
+                    elif etype in ("toolcall_start", "toolcall_delta"):
+                        if result:
+                            result = event.get("partial")
 
-                elif etype == "error":
-                    result = event.get("error")
+                    elif etype == "done":
+                        result = event.get("message")
 
-            if not result:
-                result = _make_error_msg("空响应")
-        except _AbortError:
-            result = result or _make_aborted_msg()
-        except Exception as e:
-            result = _make_error_msg(str(e))
+                    elif etype == "error":
+                        result = event.get("error")
 
-        return result
+                if not result:
+                    result = _make_error_msg("空响应")
+
+                # 检查是否是临时错误（限流、超时等），决定是否重试
+                if attempt < max_retries and _is_retryable(result):
+                    delay = base_delay * (2 ** attempt)
+                    print(f"[Agent] LLM 临时错误，{delay:.0f}s 后重试 ({attempt + 1}/{max_retries}): {result.get('errorMessage', '')}", file=__import__("sys").stderr)
+                    await asyncio.sleep(delay)
+                    continue
+
+                return result
+
+            except _AbortError:
+                return result or _make_aborted_msg()
+            except asyncio.TimeoutError:
+                if attempt < max_retries:
+                    delay = base_delay * (2 ** attempt)
+                    print(f"[Agent] LLM 超时，{delay:.0f}s 后重试 ({attempt + 1}/{max_retries})", file=__import__("sys").stderr)
+                    await asyncio.sleep(delay)
+                    continue
+                return _make_error_msg("LLM 请求超时")
+            except Exception as e:
+                if attempt < max_retries and _is_retryable_exception(e):
+                    delay = base_delay * (2 ** attempt)
+                    print(f"[Agent] LLM 错误，{delay:.0f}s 后重试 ({attempt + 1}/{max_retries}): {e}", file=__import__("sys").stderr)
+                    await asyncio.sleep(delay)
+                    continue
+                return _make_error_msg(str(e))
+
+        return result or _make_error_msg("重试耗尽")
 
     # ── 并行工具执行 ──
 
@@ -593,6 +785,43 @@ JSON 包含两个字段：
 
 class _AbortError(Exception):
     pass
+
+
+# ── 重试判断 ──
+
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_ERROR_KEYWORDS = ["timeout", "rate limit", "too many requests",
+                             "server error", "service unavailable", "gateway timeout",
+                             "temporarily unavailable", "overloaded"]
+
+
+def _is_retryable(result: dict) -> bool:
+    """判断 LLM 响应是否可重试的临时错误。"""
+    stop_reason = result.get("stopReason", "")
+    if stop_reason != "error":
+        return False
+    error_msg = (result.get("errorMessage", "") or "").lower()
+    # 检查 HTTP 状态码
+    for code in _RETRYABLE_STATUS_CODES:
+        if str(code) in error_msg:
+            return True
+    # 检查关键词
+    for kw in _RETRYABLE_ERROR_KEYWORDS:
+        if kw in error_msg:
+            return True
+    return False
+
+
+def _is_retryable_exception(e: Exception) -> bool:
+    """判断异常是否可重试。"""
+    msg = str(e).lower()
+    for kw in _RETRYABLE_ERROR_KEYWORDS:
+        if kw in msg:
+            return True
+    # Connection errors
+    if any(x in msg for x in ["connection", "reset", "refused", "broken", "name resolution"]):
+        return True
+    return False
 
 
 # ── Helpers ──

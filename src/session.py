@@ -1,121 +1,219 @@
 """
-Session 管理
+Session 管理 — 纯 append-only JSONL 会话存储
 
-包含:
-  1. SessionManager — 将消息持久化到 context.jsonl
-  2. AuthStorage — API Key 持久化
-  3. SettingsManager — 设置持久化
+参考 pi-mono 设计：
+- 单个 session.jsonl 文件，append-only，永不覆盖
+- 多种 entry 类型：session(header), message, compaction
+- build_session_context() 处理压缩重建 LLM 消息列表
+
+文件格式:
+{"type":"session","version":1,"id":"...","timestamp":"...","cwd":"..."}
+{"type":"message","seq":0,"timestamp":"...","message":{...role, content...}}
+{"type":"message","seq":1,"timestamp":"...","message":{...}}
+{"type":"compaction","timestamp":"...","summary":"...","firstKeptSeq":0,"tokensBefore":...}
+{"type":"message","seq":2,"timestamp":"...","message":{...}}
+
+AuthStorage 和 SettingsManager 保留不动。
 """
 
 import json
 import os
+import time
 from pathlib import Path
+
+
+CURRENT_SESSION_VERSION = 1
 
 
 # ── SessionManager ──
 
 class SessionManager:
-    """简化版 SessionManager — 仅支持 append + load 的 JSONL 文件"""
+    """纯 append-only 会话存储，context.jsonl → session.jsonl"""
 
-    def __init__(self, channel_dir: str, create: bool = True):
+    def __init__(self, channel_dir: str):
         self.channel_dir = channel_dir
-        self.file_path = os.path.join(channel_dir, "context.jsonl")
-        self._entries: list[dict] = []
+        self.file_path = os.path.join(channel_dir, "session.jsonl")
+        self._entries: list[dict] = []  # 完整 entry 列表（含 header）
+        self._msg_seq: int = 0          # 下一条消息的 seq
+        self._modified = False
 
         Path(channel_dir).mkdir(parents=True, exist_ok=True)
+        self._load_or_create()
 
-        if create and not os.path.exists(self.file_path):
-            Path(self.file_path).write_text("", encoding="utf-8")
+    # ── 文件操作 ──
 
-        self._load()
+    def _load_or_create(self) -> None:
+        if os.path.exists(self.file_path):
+            self._load()
+        else:
+            self._create_new()
+
+    def _create_new(self) -> None:
+        import uuid
+        header = {
+            "type": "session",
+            "version": CURRENT_SESSION_VERSION,
+            "id": str(uuid.uuid4()),
+            "timestamp": _now_iso(),
+            "cwd": self.channel_dir,
+        }
+        self._entries = [header]
+        self._msg_seq = 0
+        self._write_all()
+        self._modified = False
 
     def _load(self) -> None:
-        self._entries = []
-        if not os.path.exists(self.file_path):
-            return
         content = Path(self.file_path).read_text("utf-8")
-        seen = set()  # 按消息文本内容去重（忽略 timestamp）
+        self._entries = []
+        self._msg_seq = 0
         for line in content.strip().split("\n"):
             if not line:
                 continue
             try:
                 entry = json.loads(line)
-                # 去重：只按文本内容去重，忽略 timestamp 差异
-                msg = entry.get("message", {})
-                texts = []
-                c = msg.get("content", "")
-                if isinstance(c, str):
-                    texts.append(c)
-                elif isinstance(c, list):
-                    for block in c:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            texts.append(block.get("text", ""))
-                content_key = "||".join(texts)  # 多段文本用 || 拼接
-                role_key = msg.get("role", "")
-                key = f"{role_key}:{content_key}"
-                if key in seen:
-                    continue
-                seen.add(key)
                 self._entries.append(entry)
+                if entry.get("type") == "message":
+                    seq = entry.get("seq", -1)
+                    if seq >= self._msg_seq:
+                        self._msg_seq = seq + 1
             except Exception:
                 pass
-        # 如果发现重复，重写文件（清理重复）
-        if len(self._entries) < content.strip().count("\n") + 1:
-            self._flush()
+        # 确保有 header
+        if not self._entries or self._entries[0].get("type") != "session":
+            self._entries = []
+            self._msg_seq = 0
+            self._create_new()
+        self._modified = False
 
-    def append_message(self, message: dict) -> None:
+    def _write_all(self) -> None:
+        """全量重写（仅用于 header 初始化或修复，不用于常规操作）"""
+        content = "\n".join(json.dumps(e, ensure_ascii=False) for e in self._entries) + "\n"
+        Path(self.file_path).write_text(content, encoding="utf-8")
+
+    def _append_entry(self, entry: dict) -> None:
+        self._entries.append(entry)
+        with open(self.file_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    # ── 写入接口 ──
+
+    def append_message(self, message: dict) -> int:
+        """追加一条消息。返回 seq（消息序号）。"""
+        seq = self._msg_seq
+        self._msg_seq += 1
         entry = {
-            "timestamp": message.get("timestamp", int(__import__("time").time() * 1000)),
+            "type": "message",
+            "seq": seq,
+            "timestamp": _now_iso(),
             "message": message,
         }
-        self._entries.append(entry)
-        try:
-            with open(self.file_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except Exception as e:
-            print(f"Failed to persist message: {e}")
+        self._append_entry(entry)
+        return seq
 
-    def _flush(self) -> None:
-        """重写整个 context.jsonl（去重后调用）"""
-        try:
-            with open(self.file_path, "w", encoding="utf-8") as f:
-                for entry in self._entries:
-                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except Exception as e:
-            print(f"Failed to flush session: {e}")
+    def append_compaction(self, summary: str, first_kept_seq: int, tokens_before: int) -> None:
+        """追加一条压缩记录。"""
+        entry = {
+            "type": "compaction",
+            "timestamp": _now_iso(),
+            "summary": summary,
+            "firstKeptSeq": first_kept_seq,
+            "tokensBefore": tokens_before,
+        }
+        self._append_entry(entry)
 
-    def save_messages(self, messages: list[dict]) -> None:
-        """替换全部消息（用于持久化 agent 完整上下文到 context.jsonl）"""
-        import time
-        self._entries = [
-            {"timestamp": m.get("timestamp", int(time.time() * 1000)), "message": m}
-            for m in messages
-        ]
-        self._flush()
+    # ── 读取接口 ──
 
-    def get_entries(self) -> list[dict]:
-        return self._entries
+    def build_session_context(self) -> list[dict]:
+        """构建 LLM 消息列表，处理 compaction 重建。
 
-    def get_messages(self) -> list[dict]:
-        return [e["message"] for e in self._entries]
+        返回 agent 使用的消息列表（不含 seq）。
+        如需同时获取 seq，使用 build_session_messages()。
+        """
+        messages, _ = self.build_session_messages()
+        return messages
 
-    def build_session_context(self) -> dict:
-        return {"messages": self.get_messages()}
+    def build_session_messages(self) -> tuple[list[dict], list[int | None]]:
+        """构建 LLM 消息列表 + 对应的 seq 列表。
+
+        Returns:
+            (messages, seqs) — seqs 与 messages 一一对应。
+            compactionSummary 的 seq 为 None。
+        """
+        # 找到最新 compaction
+        compaction = None
+        for entry in reversed(self._entries):
+            if entry.get("type") == "compaction":
+                compaction = entry
+                break
+
+        messages: list[dict] = []
+        seqs: list[int | None] = []
+
+        if compaction:
+            first_seq = compaction["firstKeptSeq"]
+            # 添加压缩摘要（seq = None）
+            messages.append({
+                "role": "compactionSummary",
+                "summary": compaction.get("summary", ""),
+                "tokensBefore": compaction.get("tokensBefore", 0),
+                "timestamp": int(time.time() * 1000),
+            })
+            seqs.append(None)
+            # 添加 seq >= first_seq 的消息
+            for entry in self._entries:
+                if entry.get("type") == "message" and entry.get("seq", -1) >= first_seq:
+                    messages.append(entry["message"])
+                    seqs.append(entry["seq"])
+        else:
+            for entry in self._entries:
+                if entry.get("type") == "message":
+                    messages.append(entry["message"])
+                    seqs.append(entry.get("seq"))
+
+        return messages, seqs
+
+    def get_all_user_texts(self) -> set[str]:
+        """获取所有用户消息文本（用于 log.jsonl 同步去重）"""
+        texts: set[str] = set()
+        for entry in self._entries:
+            if entry.get("type") == "message":
+                msg = entry.get("message", {})
+                if msg.get("role") == "user":
+                    content = msg.get("content", "")
+                    if isinstance(content, list):
+                        for c in content:
+                            if isinstance(c, dict) and c.get("type") == "text":
+                                texts.add(c.get("text", ""))
+                    elif isinstance(content, str):
+                        texts.add(content)
+        return texts
+
+    def get_message_count(self) -> int:
+        return sum(1 for e in self._entries if e.get("type") == "message")
+
+    def get_last_message_seq(self) -> int:
+        """获取最后一条消息的 seq（用于判断哪些消息已持久化）"""
+        for entry in reversed(self._entries):
+            if entry.get("type") == "message":
+                return entry.get("seq", -1)
+        return -1
+
+    def debug_entries(self) -> list[dict]:
+        """返回所有 entry（用于调试）"""
+        return list(self._entries)
+
+    # ── 工厂方法 ──
 
     @staticmethod
-    def open(file_path: str, channel_dir: str) -> "SessionManager":
-        mgr = SessionManager(channel_dir, create=False)
-        if os.path.exists(file_path):
-            mgr.file_path = file_path
-            mgr._load()
-        return mgr
+    def open(channel_dir: str) -> "SessionManager":
+        return SessionManager(channel_dir)
 
     @staticmethod
     def create(channel_dir: str) -> "SessionManager":
-        return SessionManager(channel_dir, create=True)
+        return SessionManager(channel_dir)
 
 
-# ── AuthStorage ──
+# ── AuthStorage（不变） ──
 
 class AuthStorage:
     """简化版 AuthStorage — 将 API Key 存储到 JSON 文件"""
@@ -161,7 +259,7 @@ class AuthStorage:
         return AuthStorage(auth_path)
 
 
-# ── SettingsManager ──
+# ── SettingsManager（不变） ──
 
 class SettingsManager:
     """简化版 SettingsManager — 设置持久化"""
@@ -195,3 +293,10 @@ class SettingsManager:
         mgr = SettingsManager(storage.settings_path)
         mgr._data = storage._data or {}
         return mgr
+
+
+# ── 辅助 ──
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()

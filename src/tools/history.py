@@ -32,6 +32,10 @@ def create_history_tool(memory_manager):
             "当你需要回忆之前讨论过的内容、决定或配置时使用。"
             "支持中文和英文关键词搜索。"
         ),
+        "prompt_snippet": "Search past conversation summaries for keywords",
+        "prompt_guidelines": [
+            "Use when you need to recall past discussions, decisions, or configurations",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

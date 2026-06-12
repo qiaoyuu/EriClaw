@@ -58,6 +58,10 @@ def create_grep_tool(executor):
             "Search file contents using regex patterns. Uses ripgrep (rg) if available, "
             "otherwise falls back to grep -r. Results include file paths and matching lines with line numbers."
         ),
+        "prompt_snippet": "Search file contents with regex patterns",
+        "prompt_guidelines": [
+            "Prefer grep over bash for content search (faster, respects .gitignore)",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

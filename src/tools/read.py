@@ -83,6 +83,11 @@ def create_read_tool(executor):
             "Read the contents of a file. Supports text files. Output is truncated to 5000 lines or 512KB. "
             "Use offset/limit for large files. For images, use bash with appropriate commands."
         ),
+        "prompt_snippet": "Read file contents with optional offset/limit pagination",
+        "prompt_guidelines": [
+            "Use offset/limit for large files to paginate",
+            "Read is preferred over bash cat for readability and line numbers",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

@@ -9,7 +9,7 @@ MemoryManager — 两层记忆系统
   data/{channelId}/
     ├── MEMORY.md       ← 长期记忆（覆盖式写入）
     ├── HISTORY.md      ← 对话归档（追加式 JSONL）
-    ├── context.jsonl    ← 当前会话消息
+    ├── session.jsonl    ← 会话消息（append-only）
     └── log.jsonl        ← 原始消息日志
 """
 

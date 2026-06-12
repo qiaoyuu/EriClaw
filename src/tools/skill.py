@@ -24,6 +24,10 @@ def create_skill_tool(skill_manager):
             "用于扩展 Agent 能力（如自动化部署、代码生成、数据迁移等）。"
             "先问用户想用哪个技能，不要自己猜。"
         ),
+        "prompt_snippet": "Execute a skill script from the skills/ directory",
+        "prompt_guidelines": [
+            "Ask the user which skill to use - don't guess",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

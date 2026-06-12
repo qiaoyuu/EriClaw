@@ -54,6 +54,11 @@ def create_edit_tool(executor):
             "Edit a file by replacing exact text. The oldText must match exactly (including whitespace). "
             "Use this for precise, surgical edits."
         ),
+        "prompt_snippet": "Edit files by exact text replacement",
+        "prompt_guidelines": [
+            "oldText must be unique in the file (not found multiple times)",
+            "oldText must match exactly including whitespace and newlines",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

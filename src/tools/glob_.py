@@ -45,6 +45,10 @@ def create_glob_tool(executor):
             "Find files by name pattern using glob matching. Uses the find command to locate files "
             "matching a pattern. Good for finding specific files when you know the name but not the location."
         ),
+        "prompt_snippet": "Find files by name pattern (glob matching)",
+        "prompt_guidelines": [
+            "Prefer glob over bash find for file discovery (simpler, cleaner output)",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

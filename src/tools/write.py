@@ -40,6 +40,11 @@ def create_write_tool(executor):
             "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. "
             "Automatically creates parent directories."
         ),
+        "prompt_snippet": "Write content to a file (auto-creates parent directories)",
+        "prompt_guidelines": [
+            "After writing, must run ls to verify the file was created",
+            "Do not assume the file was written successfully - always verify",
+        ],
         "parameters": {
             "type": "object",
             "properties": {

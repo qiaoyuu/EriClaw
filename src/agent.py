@@ -12,12 +12,13 @@ from pathlib import Path
 from src.agent_core import Agent, convert_to_llm
 from src.llm.client import complete
 from src.memory import MemoryManager
+from src.memory.service import MemoryService
 from src.skills import SkillManager
 from src.log import info, warn as log_warn
 from src.prompt import build_system_prompt
 from src.sandbox import create_executor, validate_sandbox
 from src.session import AuthStorage, SessionManager, SettingsManager
-from src.tools import create_eri_tools, set_upload_function, create_history_tool, create_skill_tool
+from src.tools import create_eri_tools, set_upload_function, create_history_tool, create_skill_tool, create_memory_tool
 
 from src.slack_context import create_slack_context
 
@@ -63,31 +64,21 @@ async def get_anthropic_api_key(auth_storage: AuthStorage) -> str:
 # ── 日志消息同步 ──
 
 def sync_log_to_session_manager(session_manager: SessionManager, channel_dir: str, exclude_slack_ts: str | None = None) -> int:
+    """从 log.jsonl 同步新用户消息到 session（append-only）。
+
+    返回同步的消息数。
+    """
     log_file = os.path.join(channel_dir, "log.jsonl")
     if not os.path.exists(log_file):
         return 0
 
-    existing_messages: set = set()
-    for entry in session_manager.get_entries():
-        if entry.get("type") == "message":
-            msg = entry.get("message") or entry
-            if msg.get("role") == "user" and msg.get("content") is not None:
-                content = msg["content"]
-                if isinstance(content, str):
-                    normalized = content
-                elif isinstance(content, list):
-                    texts = [c.get("text", "") for c in content if c.get("type") == "text"]
-                    normalized = " ".join(texts)
-                else:
-                    continue
-
-                normalized = normalized.split("\n\n<attachments>")[0]
-                existing_messages.add(normalized)
+    # 获取 session 中已有的用户消息文本（去重用）
+    existing_texts = session_manager.get_all_user_texts()
 
     log_content = Path(log_file).read_text("utf-8")
     log_lines = [l for l in log_content.strip().split("\n") if l]
 
-    new_messages = []
+    count = 0
 
     for line in log_lines:
         try:
@@ -101,7 +92,7 @@ def sync_log_to_session_manager(session_manager: SessionManager, channel_dir: st
 
             user_name = log_msg.get("userName") or log_msg.get("user") or "unknown"
             message_text = f"[{user_name}]: {log_msg.get('text', '')}"
-            if message_text in existing_messages:
+            if message_text in existing_texts:
                 continue
 
             msg_time = int(
@@ -110,26 +101,18 @@ def sync_log_to_session_manager(session_manager: SessionManager, channel_dir: st
                 else log_msg["date"]
             )
 
-            new_messages.append({
+            message = {
+                "role": "user",
+                "content": [{"type": "text", "text": message_text}],
                 "timestamp": msg_time,
-                "message": {
-                    "role": "user",
-                    "content": [{"type": "text", "text": message_text}],
-                    "timestamp": msg_time,
-                },
-            })
-            existing_messages.add(message_text)
+            }
+            session_manager.append_message(message)
+            existing_texts.add(message_text)
+            count += 1
         except Exception:
             pass
 
-    if not new_messages:
-        return 0
-
-    new_messages.sort(key=lambda x: x["timestamp"])
-    for entry in new_messages:
-        session_manager.append_message(entry["message"])
-
-    return len(new_messages)
+    return count
 
 
 from datetime import datetime
@@ -156,13 +139,15 @@ class AgentRunner:
     # ── MEMORY.md 读取 ──
 
     def clear_session(self) -> None:
-        """清空 agent 消息和 context.jsonl"""
-        if self._agent:
-            self._agent.messages.clear()
-        self._clear_context_file()
-        # 重建 SessionManager
+        """清空 agent 消息，重建 session 文件"""
         channel_dir = os.path.join(self.working_dir, self.channel_id)
-        self._session_manager = SessionManager.create(channel_dir)
+        # 删除旧 session 文件，让 ensure_session 重建
+        session_file = os.path.join(channel_dir, "session.jsonl")
+        if os.path.exists(session_file):
+            os.remove(session_file)
+        self._session_manager = None
+        self.session = None
+        self._agent = None
 
     def _read_memory(self) -> str:
         parts = []
@@ -220,16 +205,15 @@ class AgentRunner:
         channel_dir = os.path.join(self.working_dir, self.channel_id)
         Path(channel_dir).mkdir(parents=True, exist_ok=True)
 
-        context_file = os.path.join(channel_dir, "context.jsonl")
-        if os.path.exists(context_file):
-            session_manager = SessionManager.open(context_file, channel_dir)
-        else:
-            session_manager = SessionManager.create(channel_dir)
+        session_manager = SessionManager.open(channel_dir)
 
         tools = create_eri_tools(self.executor)
 
         memory_manager = MemoryManager(channel_dir)
         tools.append(create_history_tool(memory_manager))
+
+        memory_service = MemoryService(channel_dir)
+        tools.append(create_memory_tool(memory_service))
 
         skill_manager = SkillManager(os.path.join(self.working_dir, "skills"), self.executor)
         tools.append(create_skill_tool(skill_manager))
@@ -242,13 +226,15 @@ class AgentRunner:
             },
             "getApiKey": lambda provider: get_anthropic_api_key(self.auth_storage),
             "memoryManager": memory_manager,
+            "memoryService": memory_service,
             "auditLog": self._write_audit_log,
         })
 
-        loaded_session = session_manager.build_session_context()
-        if loaded_session.get("messages") and len(loaded_session["messages"]) > 0:
-            agent.messages = loaded_session["messages"]
-            info(f"[{self.channel_id}] 从 context.jsonl 加载了 {len(loaded_session['messages'])} 条消息")
+        # 从 session 加载消息（含 seq）
+        msgs, seqs = session_manager.build_session_messages()
+        if msgs:
+            agent.load_messages_with_seqs(msgs, seqs)
+            info(f"[{self.channel_id}] 从 session.jsonl 加载了 {len(msgs)} 条消息")
 
         workspace_settings_dir = os.path.join(self.working_dir, "..", "workspace")
         Path(workspace_settings_dir).mkdir(parents=True, exist_ok=True)
@@ -288,6 +274,7 @@ class AgentRunner:
             self._agent.system_prompt = build_system_prompt(
                 workspace_path, self.channel_id,
                 memory=memory,
+                tools=self._agent.tools,
             )
 
             # 设置上传函数（attach 工具）
@@ -295,12 +282,14 @@ class AgentRunner:
                 ctx.get("upload_file", _noop_async)(file_path, title)
             ))
 
+            # 从 log.jsonl 同步新消息到 session
             synced = sync_log_to_session_manager(self._session_manager, channel_dir, exclude_slack_ts)
             if synced > 0:
                 info(f"[{self.channel_id}] 从 log.jsonl 同步了 {synced} 条消息")
-                reloaded = self._session_manager.build_session_context()
-                if reloaded.get("messages") and len(reloaded["messages"]) > 0:
-                    self._agent.messages = reloaded["messages"]
+                # 重新从 session 加载消息（含新同步的 + 正确的 seq）
+                msgs, seqs = self._session_manager.build_session_messages()
+                if msgs:
+                    self._agent.load_messages_with_seqs(msgs, seqs)
 
             unsubscribe = self._agent.subscribe(lambda event: self._handle_event(event, ctx))
 
@@ -309,6 +298,9 @@ class AgentRunner:
                 await ctx["flush"]()
             finally:
                 unsubscribe()
+
+            # 持久化本轮新增的消息（seq 为 None 的表示尚未写入 session）
+            self._persist_new_messages()
 
             messages = self._agent.messages
             last_assistant = None
@@ -320,9 +312,23 @@ class AgentRunner:
             return _extract_text(last_assistant) if last_assistant else ""
         finally:
             self.running = False
-            # 将完整消息状态持久化到 context.jsonl
-            if self._agent and self._session_manager:
-                self._session_manager.save_messages(self._agent.messages)
+
+    def _persist_new_messages(self) -> None:
+        """将 agent 中新增的消息（seq=None）持久化到 session。"""
+        if not self._agent or not self._session_manager:
+            return
+        msgs = self._agent.messages
+        seqs = self._agent._message_seqs
+        if len(msgs) != len(seqs):
+            return
+        persisted = 0
+        for i, (msg, seq) in enumerate(zip(msgs, seqs)):
+            if seq is None and msg.get("role") in ("user", "assistant", "toolResult"):
+                new_seq = self._session_manager.append_message(msg)
+                seqs[i] = new_seq
+                persisted += 1
+        if persisted:
+            info(f"[{self.channel_id}] 持久化了 {persisted} 条新消息到 session.jsonl")
 
     def _handle_event(self, event: dict, ctx) -> None:
         import asyncio
@@ -331,30 +337,29 @@ class AgentRunner:
         if etype == "tool_execution_start":
             label = (event.get("args") or {}).get("label", event.get("toolName", ""))
             info(f"  -> {event.get('toolName')}: {label}")
-            asyncio.ensure_future(ctx["respond"](f"_-> {event.get('toolName')}: {label}_"))
+            # 不发送飞书消息，减少 API 调用
 
         elif etype == "tool_execution_end":
             result_str = _extract_tool_result(event.get("result"))
             status = "ERR" if event.get("isError") else "OK"
             info(f"  {status} {event.get('toolName')}")
 
-            asyncio.ensure_future(ctx["respond_in_thread"](
-                f"*{status} {event.get('toolName')}*\n```\n{_truncate(result_str, 1500)}\n```"
-            ))
-
+            # 只在出错时通知用户
             if event.get("isError"):
-                asyncio.ensure_future(ctx["respond"](f"_Error: {_truncate(result_str, 200)}_"))
+                asyncio.ensure_future(ctx["respond"](f"_Error ({event.get('toolName')}): {_truncate(result_str, 200)}_"))
 
         elif etype == "compaction_start":
             info("上下文压缩开始")
-            asyncio.ensure_future(ctx["respond"]("_正在压缩上下文..._"))
 
         elif etype == "compaction_end":
             saved = event.get("tokensBefore", 0) - event.get("tokensAfter", 0)
             info(f"上下文压缩完成 (节省 {saved} tokens)")
-            # 持久化已交由 _compact_if_needed 中的 MemoryManager 处理
-            # 不向用户展示压缩摘要，只删除"正在压缩..."提示
-            asyncio.ensure_future(ctx["delete_message"]())
+            first_kept_seq = event.get("firstKeptSeq")
+            summary = event.get("summary", "")
+            tokens_before = event.get("tokensBefore", 0)
+            if first_kept_seq is not None and summary and self._session_manager:
+                self._session_manager.append_compaction(summary, first_kept_seq, tokens_before)
+                info(f"  compaction entry 已写入 session (firstKeptSeq={first_kept_seq})")
 
     def abort(self) -> None:
         if self._agent:

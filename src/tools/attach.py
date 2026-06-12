@@ -42,6 +42,8 @@ def create_attach_tool():
             "Use this to share files, images, or documents with the user. "
             "Only files from the workspace can be attached."
         ),
+        "prompt_snippet": "Attach a file to your response",
+        "prompt_guidelines": [],
         "parameters": {
             "type": "object",
             "properties": {

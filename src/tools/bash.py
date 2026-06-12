@@ -50,6 +50,12 @@ def create_bash_tool(executor):
             "Returns stdout and stderr combined. Output is truncated to last ~5000 lines or 512KB. "
             "Use this as your primary tool for exploring code, running builds, git operations, etc."
         ),
+        "prompt_snippet": "Execute bash commands in the working directory",
+        "prompt_guidelines": [
+            "Bash is primary for file operations and system tasks",
+            "Use the label parameter to describe what the command does",
+            "如果命令失败，换一种方式重试",
+        ],
         "parameters": {
             "type": "object",
             "properties": {
